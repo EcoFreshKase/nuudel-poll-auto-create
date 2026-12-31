@@ -99,7 +99,7 @@ def main():
 
     s = requests.Session()  # keeps the PHP session cookie between steps
     s.headers.update({"Accept-Language": "en",
-                      "User-Agent": "nuudel-monthly-poll/1.0"})
+                      "User-Agent": "nuudel-poll-auto-create/1.0"})
     step1 = f"{a.base}/create_poll.php?type=date"
     step2 = f"{a.base}/create_date_poll.php"
 
