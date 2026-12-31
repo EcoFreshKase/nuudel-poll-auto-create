@@ -29,6 +29,12 @@ Arguments:
     --base URL     Address of the Nuudel (Framadate) site to use.
                    Expects a URL with https:// and no slash at the end.
                    Default: https://nuudel.digitalcourage.de
+    --link-file PATH
+                   For automation with public logs. Prints neither poll link
+                   and hides error details that may contain them. After the
+                   poll is created, writes only the public link to PATH, or
+                   an empty file if that link is not clearly found.
+                   Default: off, both links are printed
     -h, --help     Show a short version of this help and exit.
 
 Needs uv, which installs the dependencies listed above on first run.
@@ -71,6 +77,31 @@ def post(session, url, data):
     return r
 
 
+def safe_public_link(base, admin_url, page):
+    """Return the public link, or None unless it is surely not the admin link.
+
+    Nuudel redirects to BASE/ADMIN_ID/admin after creating a poll. Without
+    that form the two links cannot be told apart, so nothing is returned.
+    """
+    host = re.escape(base)
+    admin = re.fullmatch(rf"{host}/([A-Za-z0-9-]+)/admin/?", admin_url)
+    if not admin:
+        return None
+    admin_ids = {admin.group(1)}
+    admin_ids |= set(re.findall(r"/([A-Za-z0-9-]+)/admin\b", page))
+    admin_ids |= set(re.findall(r"\badmin=([A-Za-z0-9-]+)", page))
+    ids = set(re.findall(rf'{host}/([A-Za-z0-9-]{{8,}})(?=["\'<\s])', page))
+    ids = [i for i in ids if not any(x in i for x in admin_ids)]
+    return f"{base}/{ids[0]}" if len(ids) == 1 else None
+
+
+def safe_error(error):
+    """Describe an exception without its message, which can contain URLs."""
+    response = getattr(error, "response", None)
+    status = f" (HTTP {response.status_code})" if response is not None else ""
+    return type(error).__name__ + status
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Create a monthly weekend date poll on Nuudel.")
@@ -91,8 +122,25 @@ def main():
                     metavar="URL",
                     help="Nuudel site, with https:// and no slash at the end "
                          "(default: %(default)s)")
+    ap.add_argument("--link-file", metavar="PATH",
+                    help="print no poll links; write only the public link to "
+                         "this file, empty if not found (for public logs)")
     a = ap.parse_args()
+    a.submitted = False
 
+    if not a.link_file:
+        run(a)
+        return
+    try:
+        run(a)
+    except (Exception, KeyboardInterrupt) as e:
+        sys.exit(f"Failed: {safe_error(e)}. " + (
+            "The poll may already exist. Check the email from Nuudel and do "
+            "not run this again before that." if a.submitted
+            else "Nothing was created."))
+
+
+def run(a):
     year, month = target_month(a.month)
     days = weekends(year, month)
     print(f"{a.title}: {', '.join(map(str, days))}")
@@ -143,10 +191,19 @@ def main():
         return
 
     # No automatic retry here: a second POST could create a duplicate.
+    a.submitted = True
     r = post(s, step2, {"enddate": end.group(1),
                         "confirmation": "confirmation"})
     if r.url.split("?")[0] == step2:
         sys.exit("Still on the creation page. Check your email before retrying.")
+    if a.link_file:
+        link = safe_public_link(a.base, r.url, r.text)
+        with open(a.link_file, "w", encoding="utf-8") as f:
+            f.write(link or "")
+        print("Poll created. Public link " + (
+            "written to the link file." if link
+            else "not clearly found, see the email from Nuudel."))
+        return
     print(f"Admin link (private): {r.url}")
     host = re.escape(a.base)
     links = set(re.findall(rf'{host}/[A-Za-z0-9-]{{8,}}(?=["\'<\s])', r.text))

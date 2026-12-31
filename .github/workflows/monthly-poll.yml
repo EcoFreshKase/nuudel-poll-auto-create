@@ -1,0 +1,80 @@
+name: Monthly poll
+
+# The logs of this workflow are public. No step may print the email address,
+# the webhook URL or a poll link.
+
+on:
+  schedule:
+    - cron: "17 8 1 * *" # 08:17 UTC on the 1st of every month
+  workflow_dispatch:
+    inputs:
+      month:
+        description: "Poll month as YYYY-MM (empty: two months from now)"
+        type: string
+        required: false
+      create:
+        description: "Really create the poll and post it to Discord (off: dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monthly-poll
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CREATE: ${{ github.event_name == 'schedule' || inputs.create }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Check inputs and secrets
+        id: prepare
+        env:
+          INPUT_MONTH: ${{ inputs.month }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NUUDEL_MAIL: ${{ secrets.NUUDEL_MAIL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: uv run --no-project python .github/scripts/monthly_poll.py prepare
+
+      # Never retry this step: a second attempt could create a duplicate poll.
+      - name: Run main.py
+        id: poll
+        env:
+          NUUDEL_MAIL: ${{ secrets.NUUDEL_MAIL }}
+          MONTH: ${{ steps.prepare.outputs.month }}
+          TITLE: ${{ steps.prepare.outputs.title }}
+        run: |
+          args=(--mail="$NUUDEL_MAIL" --name="Alex" --title="$TITLE"
+                --month="$MONTH" --link-file="$RUNNER_TEMP/public-link.txt")
+          if [ "$CREATE" = "true" ]; then
+            args+=(--create)
+          fi
+          uv run --script main.py "${args[@]}"
+
+      - name: Post to Discord
+        id: discord
+        if: env.CREATE == 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MONTH: ${{ steps.prepare.outputs.month }}
+        run: |
+          export LINK_FILE="$RUNNER_TEMP/public-link.txt"
+          uv run --no-project python .github/scripts/monthly_poll.py notify
+
+      - name: Explain a failed Discord post
+        if: always() && env.CREATE == 'true' && steps.poll.outcome == 'success' && steps.discord.outcome != 'success'
+        run: |
+          echo "::error::The poll already exists, only the Discord post failed. Do NOT re-run this job or start a new run. Share the public link from Nuudel's email by hand."
+          exit 1
