@@ -6,11 +6,11 @@
 """Create a monthly weekend date poll on Nuudel (Framadate) with plain HTTP.
 
 Dry run (stops at the review page, creates nothing):
-    uv run main.py --mail you@example.org --name "Your name" --title "My poll"
+    uv run src/main.py --mail you@example.org --name "Your name" --title "My poll"
 Really create the poll:
-    uv run main.py --mail you@example.org --name "Your name" --title "My poll" --create
+    uv run src/main.py --mail you@example.org --name "Your name" --title "My poll" --create
 Other month:
-    uv run main.py --mail you@example.org --name "Your name" --title "My poll" --month 2027-04
+    uv run src/main.py --mail you@example.org --name "Your name" --title "My poll" --month 2027-04
 
 Arguments:
     --mail MAIL    Required. Email address of the poll's author. Nuudel sends
@@ -30,7 +30,7 @@ Arguments:
                    Expects a URL with https:// and no slash at the end.
                    Default: https://nuudel.digitalcourage.de
     --link-file PATH
-                   For automation with public logs. Prints neither poll link
+                   For automation. Prints neither poll link
                    and hides error details that may contain them. After the
                    poll is created, writes only the public link to PATH, or
                    an empty file if that link is not clearly found.
@@ -124,7 +124,7 @@ def main():
                          "(default: %(default)s)")
     ap.add_argument("--link-file", metavar="PATH",
                     help="print no poll links; write only the public link to "
-                         "this file, empty if not found (for public logs)")
+                         "this file, empty if not found")
     a = ap.parse_args()
     a.submitted = False
 

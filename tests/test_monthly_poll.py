@@ -17,18 +17,18 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
+SRC = Path(__file__).resolve().parent.parent / "src"
 
 
 def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    spec = importlib.util.spec_from_file_location(name, SRC / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 main = load("main", "main.py")
-monthly = load("monthly_poll", ".github/scripts/monthly_poll.py")
+monthly = load("monthly_poll", "monthly_poll.py")
 
 PUBLIC = "abcdEFGH12345678"
 ADMIN = PUBLIC + "SECRET99"  # Framadate: public ID plus 8 random characters
@@ -60,48 +60,34 @@ class MonthAndTitle(unittest.TestCase):
         self.assertEqual(monthly.poll_title(2026, 12), "DSA MBO 2026 Dezember")
 
 
-class Prepare(unittest.TestCase):
-    def prepare(self, **env):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp, "output")
-            output.touch()
-            log, code = io.StringIO(), 0
-            with contextlib.redirect_stdout(log):
-                try:
-                    monthly.prepare({"GITHUB_OUTPUT": str(output),
-                                     "RUN_ATTEMPT": "1", **env},
-                                    date(2026, 11, 1))
-                except SystemExit as e:
-                    code = e.code
-            for secret in (MAIL, "hook-token"):
-                self.assertNotIn(secret, log.getvalue() + output.read_text())
-            return code, log.getvalue(), output.read_text()
+class Settings(unittest.TestCase):
+    def settings(self, **env):
+        return monthly.settings(env, date(2026, 11, 1))
 
-    def test_dry_run_needs_no_webhook_and_may_be_rerun(self):
-        code, _, output = self.prepare(CREATE="false", NUUDEL_MAIL=MAIL,
-                                       RUN_ATTEMPT="2")
-        self.assertEqual(code, 0)
-        self.assertEqual(output, "month=2027-01\ntitle=DSA MBO 2027 Januar\n")
+    def test_dry_run_is_the_default_and_needs_no_webhook(self):
+        self.assertEqual(self.settings(NUUDEL_MAIL=MAIL),
+                         (False, MAIL, "", "2027-01", "DSA MBO 2027 Januar"))
 
-    def test_create(self):
-        code, _, _ = self.prepare(CREATE="true", NUUDEL_MAIL=MAIL,
-                                  DISCORD_WEBHOOK_URL=HOOK)
-        self.assertEqual(code, 0)
+    def test_create_strips_secrets(self):
+        self.assertEqual(
+            self.settings(CREATE="true", NUUDEL_MAIL=MAIL + "\n",
+                          DISCORD_WEBHOOK_URL=HOOK + "\n", MONTH="2027-03"),
+            (True, MAIL, HOOK, "2027-03", "DSA MBO 2027 März"))
 
     def test_refusals(self):
         good = {"CREATE": "true", "NUUDEL_MAIL": MAIL,
                 "DISCORD_WEBHOOK_URL": HOOK}
         for change, message in [
-                ({"RUN_ATTEMPT": "2"}, "re-run"),
                 ({"NUUDEL_MAIL": ""}, "NUUDEL_MAIL is missing"),
                 ({"DISCORD_WEBHOOK_URL": ""}, "DISCORD_WEBHOOK_URL is missing"),
                 ({"DISCORD_WEBHOOK_URL": "https://example.org/hook-token"},
                  "not a Discord webhook"),
-                ({"INPUT_MONTH": "2027-13"}, "YYYY-MM")]:
+                ({"MONTH": "2027-13"}, "YYYY-MM")]:
             with self.subTest(message):
-                code, log, output = self.prepare(**{**good, **change})
-                self.assertEqual((code, output), (1, ""))
-                self.assertIn(message, log)
+                with self.assertRaises(SystemExit) as e:
+                    self.settings(**{**good, **change})
+                self.assertIn(message, str(e.exception.code))
+                self.assertNotIn("hook-token", str(e.exception.code))
 
 
 class FakeNuudel(BaseHTTPRequestHandler):
@@ -153,7 +139,7 @@ class MainPy(unittest.TestCase):
 
     def run_main(self, *args):
         result = subprocess.run(
-            [sys.executable, str(ROOT / "main.py"), f"--mail={MAIL}",
+            [sys.executable, str(SRC / "main.py"), f"--mail={MAIL}",
              "--name=Alex", "--title=Test", "--month=2027-01",
              f"--base={self.server.base}", *args],
             capture_output=True, text=True,
@@ -223,30 +209,49 @@ class SafePublicLink(unittest.TestCase):
             f'"{self.base}/{PUBLIC}" "{self.base}/something-else"'))
 
 
-class Discord(unittest.TestCase):
-    def notify(self, link, effects):
+class Run(unittest.TestCase):
+    """The whole run, with main.py and Discord mocked."""
+
+    def run_poll(self, link, effects, create="true", code=0):
         log = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp, "link")
-            file.write_text(link)
-            with mock.patch.object(monthly, "send", side_effect=effects) as send, \
-                    mock.patch.object(monthly.time, "sleep"), \
-                    contextlib.redirect_stdout(log):
-                code = 0
-                try:
-                    monthly.notify({"LINK_FILE": str(file), "MONTH": "2027-03",
-                                    "DISCORD_WEBHOOK_URL": HOOK})
-                except SystemExit as e:
-                    code = e.code
-        for private in ("hook-token", PUBLIC):
-            self.assertNotIn(private, log.getvalue() + str(code))
-        return code, send
+
+        def fake_main(command):
+            self.command = command
+            if code == 0 and create == "true":
+                file = next(a for a in command if a.startswith("--link-file="))
+                Path(file.split("=", 1)[1]).write_text(link)
+            return subprocess.CompletedProcess(command, code)
+
+        with mock.patch.object(monthly.subprocess, "run", fake_main), \
+                mock.patch.object(monthly, "send", side_effect=effects) as send, \
+                mock.patch.object(monthly.time, "sleep"), \
+                contextlib.redirect_stdout(log):
+            result = 0
+            try:
+                monthly.run({"CREATE": create, "MONTH": "2027-03",
+                             "NUUDEL_MAIL": MAIL, "DISCORD_WEBHOOK_URL": HOOK},
+                            date(2027, 1, 1))
+            except SystemExit as e:
+                result = e.code
+        for private in ("hook-token", PUBLIC, MAIL):
+            self.assertNotIn(private, log.getvalue() + str(result))
+        return result, send
+
+    def test_dry_run_neither_creates_nor_posts(self):
+        code, send = self.run_poll("", [None], create="false")
+        self.assertEqual((code, send.call_count), (0, 0))
+        self.assertNotIn("--create", self.command)
+
+    def test_failed_poll_is_not_posted(self):
+        code, send = self.run_poll("", [None], code=1)
+        self.assertEqual((code, send.call_count), (1, 0))
+        self.assertIn("--create", self.command)
 
     def error(self, status):
         return urllib.error.HTTPError(HOOK, status, "x", {}, io.BytesIO())
 
     def test_message_with_link(self):
-        code, send = self.notify(f"https://n.example/{PUBLIC}", [None])
+        code, send = self.run_poll(f"https://n.example/{PUBLIC}", [None])
         payload = send.call_args.args[1]
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -255,19 +260,19 @@ class Discord(unittest.TestCase):
         self.assertEqual(payload["allowed_mentions"], {"parse": ["everyone"]})
 
     def test_message_without_link(self):
-        _, send = self.notify("", [None])
+        _, send = self.run_poll("", [None])
         content = send.call_args.args[1]["content"]
         self.assertIn("E-Mail von Nuudel", content)
         self.assertNotIn("http", content)
 
     def test_retries_temporary_errors(self):
-        code, send = self.notify("", [self.error(429), OSError(HOOK), None])
+        code, send = self.run_poll("", [self.error(429), OSError(HOOK), None])
         self.assertEqual((code, send.call_count), (0, 3))
 
     def test_gives_up(self):
-        code, send = self.notify("", [self.error(503)] * 4)
+        code, send = self.run_poll("", [self.error(503)] * 4)
         self.assertEqual((bool(code), send.call_count), (True, 4))
-        code, send = self.notify("", [self.error(404)])
+        code, send = self.run_poll("", [self.error(404)])
         self.assertEqual((bool(code), send.call_count), (True, 1))
 
     def test_request(self):

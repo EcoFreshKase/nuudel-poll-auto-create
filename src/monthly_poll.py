@@ -1,15 +1,25 @@
-"""Helper for .github/workflows/monthly-poll.yml. Standard library only.
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["requests"]
+# ///
+"""Create the monthly poll with main.py and post its public link to Discord.
 
-    monthly_poll.py prepare   check inputs and secrets, output month and title
-    monthly_poll.py notify    post the public poll link to Discord
+Run by the CronJob in k8s/cronjob.yaml. Settings come from the environment:
 
-All input comes from environment variables. The Actions logs are public, so
-nothing here may print the email address, the webhook URL or a poll link.
+    NUUDEL_MAIL          Required. Author's email address.
+    DISCORD_WEBHOOK_URL  Required to create a poll, not for a dry run.
+    CREATE               "true" creates and posts the poll, else dry run.
+    MONTH                YYYY-MM. Default: two months from now.
+
+Nothing here may print the email address, the webhook URL or a poll link, so
+that they do not end up in the cluster's logs.
 """
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -24,11 +34,7 @@ WEBHOOK = re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com"
                      r"/api/(?:v[0-9]+/)?webhooks/[0-9]+/[\w-]+/?(?:\?\S*)?",
                      re.ASCII)
 ATTEMPTS = 4
-
-
-def fail(message):
-    print(f"::error::{message}")
-    sys.exit(1)
+MAIN = Path(__file__).with_name("main.py")
 
 
 def poll_month(text, today):
@@ -45,29 +51,22 @@ def poll_title(year, month):
     return f"DSA MBO {year} {MONTHS_DE[month - 1]}"
 
 
-def prepare(env, today):
+def settings(env, today):
+    """Check the environment. Return (create, mail, webhook, month, title)."""
     create = env.get("CREATE") == "true"
-    if create and env.get("RUN_ATTEMPT") != "1":
-        fail("This is a re-run, so no poll is created: it could be a "
-             "duplicate. Check the email from Nuudel. If there is no poll "
-             "yet, start a new run instead.")
-    if not env.get("NUUDEL_MAIL", "").strip():
-        fail("The repository secret NUUDEL_MAIL is missing.")
-    if create:
-        webhook = env.get("DISCORD_WEBHOOK_URL", "").strip()
-        if not webhook:
-            fail("The repository secret DISCORD_WEBHOOK_URL is missing.")
-        if not WEBHOOK.fullmatch(webhook):
-            fail("The repository secret DISCORD_WEBHOOK_URL is not a Discord "
-                 "webhook URL.")
+    mail = env.get("NUUDEL_MAIL", "").strip()
+    webhook = env.get("DISCORD_WEBHOOK_URL", "").strip()
+    if not mail:
+        sys.exit("NUUDEL_MAIL is missing.")
+    if create and not webhook:
+        sys.exit("DISCORD_WEBHOOK_URL is missing.")
+    if create and not WEBHOOK.fullmatch(webhook):
+        sys.exit("DISCORD_WEBHOOK_URL is not a Discord webhook URL.")
     try:
-        year, month = poll_month(env.get("INPUT_MONTH", ""), today)
+        year, month = poll_month(env.get("MONTH", ""), today)
     except ValueError as e:
-        fail(e)
-    title = poll_title(year, month)
-    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-        f.write(f"month={year}-{month:02}\ntitle={title}\n")
-    print(f"{'Create' if create else 'Dry run'}: {title}")
+        sys.exit(str(e))
+    return create, mail, webhook, f"{year}-{month:02}", poll_title(year, month)
 
 
 def discord_payload(month, link):
@@ -118,18 +117,27 @@ def post_to_discord(webhook, payload):
     return False
 
 
-def notify(env):
-    link = Path(env["LINK_FILE"]).read_text(encoding="utf-8").strip()
-    if not post_to_discord(env["DISCORD_WEBHOOK_URL"].strip(),
-                           discord_payload(env["MONTH"], link)):
-        sys.exit("The Discord message could not be posted.")
+def run(env, today):
+    create, mail, webhook, month, title = settings(env, today)
+    print(f"{'Create' if create else 'Dry run'}: {title}", flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        link_file = Path(tmp, "public-link.txt")
+        command = [sys.executable, str(MAIN), f"--mail={mail}", "--name=Alex",
+                   f"--title={title}", f"--month={month}",
+                   f"--link-file={link_file}"]
+        # Never retry this: a second attempt could create a duplicate poll.
+        code = subprocess.run(command + ["--create"] * create).returncode
+        if code:
+            sys.exit(code)
+        if not create:
+            return
+        link = link_file.read_text(encoding="utf-8").strip()
+    if not post_to_discord(webhook, discord_payload(month, link)):
+        sys.exit("The poll already exists, only the Discord post failed. Do "
+                 "NOT run this again. Share the public link from Nuudel's "
+                 "email by hand.")
     print("Discord message posted.")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["prepare"]:
-        prepare(os.environ, datetime.now(ZoneInfo("Europe/Berlin")).date())
-    elif sys.argv[1:] == ["notify"]:
-        notify(os.environ)
-    else:
-        sys.exit("Usage: monthly_poll.py prepare|notify")
+    run(os.environ, datetime.now(ZoneInfo("Europe/Berlin")).date())

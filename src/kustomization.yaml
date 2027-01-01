@@ -1,0 +1,13 @@
+# Packs the scripts into a ConfigMap, used by ../k8s. This has to be next to
+# the scripts: Kustomize may include another directory, but not single files
+# from it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+  - name: nuudel-poll-scripts
+    files:
+      - main.py
+      - monthly_poll.py
+generatorOptions:
+  # Every run is a new pod and reads the current ConfigMap, so no hash needed.
+  disableNameSuffixHash: true

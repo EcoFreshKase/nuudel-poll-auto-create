@@ -1,0 +1,72 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: monthly-poll
+  namespace: nuudel-poll
+spec:
+  schedule: "0 8 1 * *" # 08:00 on the 1st of every month
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 86400 # catch up if the server was off
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # Never retry: a second attempt could create a duplicate poll.
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: monthly-poll
+              image: ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:e77ac878fd4efce2e1def4c187ce5c96b81ad57ef7a744adb29e668650479e02
+              command: ["uv", "run", "--script", "/app/monthly_poll.py"]
+              env:
+                - name: CREATE
+                  value: "true"
+                - name: NUUDEL_MAIL
+                  valueFrom:
+                    secretKeyRef:
+                      name: nuudel-poll
+                      key: NUUDEL_MAIL
+                - name: DISCORD_WEBHOOK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: nuudel-poll
+                      key: DISCORD_WEBHOOK_URL
+                # The root file system is read-only, uv needs a writable home.
+                - name: HOME
+                  value: /tmp
+                - name: UV_CACHE_DIR
+                  value: /tmp/uv-cache
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              volumeMounts:
+                - name: scripts
+                  mountPath: /app
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: scripts
+              configMap:
+                name: nuudel-poll-scripts
+            - name: tmp
+              emptyDir: {}
